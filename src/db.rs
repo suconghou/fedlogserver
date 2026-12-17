@@ -1,7 +1,7 @@
 use futures::TryStreamExt;
-use mongodb::Database;
 use mongodb::bson::{DateTime, Document, doc, to_bson};
-use mongodb::{Client, options::ClientOptions};
+use mongodb::options::{AggregateOptions, ClientOptions};
+use mongodb::{Client, Database};
 use serde_json::Value;
 use std::env;
 use std::time::{Duration, SystemTime};
@@ -52,165 +52,145 @@ impl DbConnection {
     pub async fn aggregate(
         &self,
         collection: &str,
-        params: Document,
-    ) -> Result<Vec<Document>, Box<dyn std::error::Error>> {
-        let mut result: Vec<Document> = Vec::new();
+        query: Query,
+    ) -> mongodb::error::Result<Vec<Document>> {
         let Some(db) = &self.db else {
-            return Ok(result);
+            return Ok(Vec::new());
         };
-        let pipeline = build_query(params);
-        let options = None;
+        let options = query.fuzzy.then(|| {
+            AggregateOptions::builder()
+                .max_time(Duration::from_secs(5))
+                .build()
+        });
         let collection = db.collection::<Document>(collection);
-        let mut cursor = collection.aggregate(pipeline, options).await?;
-        while let Some(item) = cursor.try_next().await? {
-            result.push(item);
-        }
-        Ok(result)
+        let cursor = collection.aggregate(query.pipeline, options).await?;
+        cursor.try_collect().await
     }
 }
 
-fn build_query(params: Document) -> Vec<Document> {
-    let mut pipeline = Vec::new();
-    let mut _match = doc! {"createdAt": build_time_filter(&params)};
-    let mut _group = doc! {};
-    let mut _project = doc! {};
-    let mut _count = doc! {};
-    let mut _sort = doc! {
-        "$sort":{
-            "createdAt":-1,
-        },
-    };
-    let mut _limit = doc! {
-        "$limit":100
-    };
-    let mut _skip = doc! {};
+pub struct Query {
+    pipeline: Vec<Document>,
+    fuzzy: bool,
+}
 
-    for (k, v) in params {
-        let Some(val) = v.as_str() else {
-            continue; // 这个基本不会用到，因为我们是从http query上解析的Document，键值都是string类型
-        };
-        let key = k.as_str();
-        match val {
-            "$exists" => {
-                _match.insert(
-                    key,
-                    doc! {
-                        "$exists":true,
-                    },
-                );
+fn like_filter(key: &str, value: &str) -> Result<Document, &'static str> {
+    if value.trim().is_empty() || value.contains('\0') || value.chars().nth(64).is_some() {
+        return Err("pattern must be 1-64 characters, nonblank and without NUL");
+    }
+    if let Some(field) = key.strip_prefix("$like.") {
+        if field.contains('\0') || field.split('.').any(|s| s.is_empty() || s.starts_with('$')) {
+            return Err("invalid field");
+        }
+        return Ok(doc! {field: {"$regex": value, "$options": "i"}});
+    }
+
+    // 全局搜索只检查顶层字符串值，字段名和非字符串值不参与匹配。
+    let matches = doc! {"$map": {
+        "input": {"$objectToArray": "$$ROOT"},
+        "in": {"$cond": [
+            {"$eq": [{"$type": "$$this.v"}, "string"]},
+            {"$regexMatch": {"input": "$$this.v", "regex": {"$literal": value}, "options": "i"}},
+            false
+        ]}
+    }};
+    Ok(doc! {"$expr": {"$anyElementTrue": [matches]}})
+}
+
+pub fn build_query(params: Document) -> Result<Query, &'static str> {
+    let mut filter = doc! {"createdAt": build_time_filter(&params)};
+    let mut likes = Vec::new();
+    let mut group = doc! {};
+    let mut project = doc! {};
+    let mut count = None;
+    let mut sort = doc! {"createdAt": -1};
+    let mut limit = 100_i64;
+    let mut skip = 0_i64;
+
+    for (key, value) in params {
+        let Some(val) = value.as_str() else { continue };
+        let key = key.as_str();
+        if key == "$like" || key.starts_with("$like.") {
+            likes.push(like_filter(key, val)?);
+            continue;
+        }
+        match (key, val) {
+            (_, "$exists") => {
+                filter.insert(key, doc! {"$exists": true});
             }
-            "" => {
-                if !key.starts_with("$") {
-                    _match.insert(
-                        key,
-                        doc! {
-                            "$exists":false,
-                        },
-                    );
+            (_, "") => {
+                if !key.starts_with('$') {
+                    filter.insert(key, doc! {"$exists": false});
                 }
             }
-            "$addToSet" => {
-                if key.starts_with("$") {
-                    _group.insert(
-                        key.trim_start_matches("$"),
-                        doc! {
-                            "$addToSet":key,
-                        },
+            (_, "$addToSet") => {
+                let field = key.trim_start_matches('$');
+                group.insert(field, doc! {"$addToSet": format!("${field}")});
+            }
+            (_, "$project") => {
+                project.insert("_id", 0);
+                project.insert(key.trim_start_matches('$'), i32::from(key.starts_with('$')));
+            }
+            ("$count", _) => count = Some(val.trim_start_matches('$').to_owned()),
+            ("$group", _) => {
+                if val.contains('%') {
+                    group.insert(
+                        "_id",
+                        doc! {"$dateToString": {
+                            "format": val, "date": "$createdAt", "timezone": "Asia/Shanghai"
+                        }},
                     );
                 } else {
-                    _group.insert(
-                        key,
-                        doc! {
-                            "$addToSet":"$".to_owned()+key,
-                        },
-                    );
+                    group.insert("_id", val);
+                }
+                group.insert("count", doc! {"$sum": 1});
+                sort = doc! {"count": -1};
+            }
+            ("$sort", _) => {
+                let direction = if val.starts_with('$') { 1 } else { -1 };
+                sort = doc! {val.trim_start_matches('$'): direction};
+            }
+            ("$limit", _) => {
+                if let Ok(n) = val.parse() {
+                    limit = if (1..=1000).contains(&n) { n } else { 10 };
                 }
             }
-            "$project" => {
-                _project.insert("_id", 0);
-                _project.insert(
-                    key.trim_start_matches("$"),
-                    if key.starts_with("$") { 1 } else { 0 },
-                );
+            ("$skip", _) => {
+                if let Ok(n @ 1..=1000) = val.parse() {
+                    skip = n;
+                }
             }
-
-            _ => match key {
-                "$count" => {
-                    _count.insert("$count", val.trim_start_matches("$"));
-                }
-                "$group" => {
-                    if val.contains("%") {
-                        _group.insert(
-                            "_id",
-                            doc! { "$dateToString":{"format":val, "date":"$createdAt","timezone":"Asia/Shanghai"} },
-                        );
-                    } else {
-                        _group.insert("_id", val);
-                    }
-                    _group.insert("count", doc! {"$sum":1});
-                    _sort.insert("$sort", doc! {"count":-1});
-                }
-                "$sort" => {
-                    if val.starts_with("$") {
-                        _sort.insert("$sort", doc! {val.trim_start_matches("$"):1});
-                    } else {
-                        _sort.insert("$sort", doc! {val:-1});
-                    }
-                }
-                "$limit" => {
-                    if let Ok(num) = val.parse::<i64>() {
-                        _limit.insert(
-                            "$limit",
-                            match num {
-                                1..=1000 => num,
-                                _ => 10,
-                            },
-                        );
-                    }
-                }
-                "$skip" => {
-                    if let Ok(num) = val.parse::<i64>() {
-                        _skip.insert(
-                            "$skip",
-                            match num {
-                                1..=1000 => num,
-                                _ => 0,
-                            },
-                        );
-                    }
-                }
-                _ => {
-                    if !key.starts_with("$") {
-                        _match.insert(key, val);
-                    }
-                }
-            },
-        };
-    }
-    if _project.is_empty() {
-        _project = doc! {
-            "_id":0,
-            "createdAt":0,
-        };
-    }
-    pipeline.push(doc! {"$match":_match});
-    if _count.is_empty() {
-        if _group.contains_key("_id") {
-            pipeline.push(doc! {"$group":_group});
-            pipeline.push(_sort);
-        } else {
-            pipeline.push(_sort);
-            pipeline.push(doc! {"$project":_project});
+            _ if !key.starts_with('$') => {
+                filter.insert(key, val);
+            }
+            _ => {}
         }
-        pipeline.push(_limit);
-        if !_skip.is_empty() {
-            pipeline.push(_skip);
-        }
+    }
+    // 允许同一字段同时存在精确条件和正则条件。
+    let fuzzy = !likes.is_empty();
+    if fuzzy {
+        filter.insert("$and", likes);
+    }
+    let mut pipeline = vec![doc! {"$match": filter}];
+    if let Some(field) = count {
+        pipeline.push(doc! {"$count": field});
     } else {
-        pipeline.push(_count);
+        let grouped = group.contains_key("_id");
+        if grouped {
+            pipeline.push(doc! {"$group": group});
+        }
+        pipeline.push(doc! {"$sort": sort});
+        if !grouped {
+            if project.is_empty() {
+                project = doc! {"_id": 0, "createdAt": 0};
+            }
+            pipeline.push(doc! {"$project": project});
+        }
+        pipeline.push(doc! {"$limit": limit});
+        if skip > 0 {
+            pipeline.push(doc! {"$skip": skip});
+        }
     }
-
-    pipeline
+    Ok(Query { pipeline, fuzzy })
 }
 
 fn build_time_filter(params: &Document) -> Document {

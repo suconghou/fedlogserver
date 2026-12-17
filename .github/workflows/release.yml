@@ -14,8 +14,6 @@ jobs:
             archive: zip
           - target: x86_64-unknown-linux-musl
             archive: tar.gz tar.xz
-          - target: x86_64-apple-darwin
-            archive: zip
     steps:
       - uses: actions/checkout@master
       - name: Compile and release
@@ -26,3 +24,25 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUSTTARGET: ${{ matrix.target }}
           ARCHIVE_TYPES: ${{ matrix.archive }}
+
+  macos:
+    name: release x86_64-apple-darwin
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    env:
+      TARGET: x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build with the native macOS SDK
+        run: |
+          rustup target add "$TARGET" --toolchain stable
+          cargo +stable build --release --locked --target "$TARGET"
+      - name: Upload archive and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="fedlogserver_${GITHUB_REF_NAME}_${TARGET}.zip"
+          zip -j "$archive" "target/$TARGET/release/fedlogserver"
+          shasum -a 256 "$archive" > "$archive.sha256sum"
+          gh release upload "$GITHUB_REF_NAME" "$archive" "$archive.sha256sum"

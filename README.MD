@@ -18,6 +18,22 @@ export MONGODB_URI='mongodb://192.168.0.3/test?authSource=admin&appName=ws' MONG
 
 ## 查询
 
+### 关键词与正则搜索
+
+沿用 `GET /stat/error_log/aggregate/{group}`。以下为解码后的查询参数，发送时请对键和值分别做 URL 编码。
+
+| 参数 | 匹配范围 |
+|---|---|
+| `$like=超时` | 任意顶层字符串字段的值包含“超时”。不搜索字段名，也不递归展开对象或数组 |
+| `$like.message=timeout` | 指定字段包含“timeout”，忽略大小写 |
+| `$like.context.detail=C\+\+` | 用点路径搜索嵌套字段中的字面量 `C++` |
+| `type=error&$like.url=/pay&$like.message=超时&$count=num` | 同时满足三个条件的事件数 |
+| `$like=超时&$group=$type&$limit=10` | 搜索后按 type 分组，返回前 10 组 |
+
+字段名由上报数据决定，无需预先注册。`$like` 按 MongoDB 正则表达式匹配，默认忽略大小写，无需加 `.*`。例如 `a.b` 匹配 `acb` 和 `a.b`，只想匹配字面量时写 `a\.b`。不同条件之间是 AND，同一个参数名只传一次。原有 `message=timeout` 仍是精确匹配。
+
+表达式限 1–64 个字符，不能全为空白或含 NUL。无效表达式或非法字段路径返回 HTTP 400。包含关键词的查询设置了 5 秒 MongoDB 执行时间上限。已知字段时优先指定字段，并用 `$gt` 和 `$lt` 缩小时间范围。
+
 **特殊的键**
 
 以`$`开头的键有特殊含义

@@ -1,9 +1,10 @@
-use crate::db::DbConnection;
+use crate::db::{DbConnection, build_query};
 use crate::ws::{QUEUE, USERS};
 use crate::{util::uniqid, ws::GroupMsg, ws::QueueItem, ws::WsConn};
 use actix_web::http::header::{CACHE_CONTROL, REFERER, USER_AGENT};
 use actix_web::{HttpMessage, HttpRequest, HttpResponse, Responder, get, post, web};
 use mongodb::bson::Document;
+use mongodb::error::ErrorKind;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -27,8 +28,16 @@ async fn aggregate(
     group: web::Path<String>,
 ) -> impl Responder {
     let group = group.into_inner();
-    match db_conn.aggregate(&group, params.into_inner()).await {
+    let query = match build_query(params.into_inner()) {
+        Ok(query) => query,
+        Err(message) => return HttpResponse::BadRequest().body(message),
+    };
+    match db_conn.aggregate(&group, query).await {
         Ok(res) => HttpResponse::Ok().json(res),
+        // MongoDB 分别对 $regex 和 $regexMatch 返回不同的正则编译错误码。
+        Err(e) if matches!(&*e.kind, ErrorKind::Command(c) if matches!(c.code, 51091 | 51111)) => {
+            HttpResponse::BadRequest().body("invalid regex")
+        }
         Err(e) => HttpResponse::InternalServerError().body(format!("{:?}", e)),
     }
 }
